@@ -1118,6 +1118,18 @@ class WeatherToolConfig:
 
 
 @dataclass(slots=True)
+class PhotoToolConfig:
+    """Photo tool settings.
+
+    ``photo_describe`` only sends a photo to a model on this device unless
+    ``allow_remote_processing`` is set: a cloud model, a remote host, or an
+    Ollama ``*-cloud`` model counts as remote.
+    """
+
+    allow_remote_processing: bool = False
+
+
+@dataclass(slots=True)
 class ToolsConfig:
     """Tools primitive settings — wraps storage and MCP configuration."""
 
@@ -1125,6 +1137,7 @@ class ToolsConfig:
     mcp: MCPConfig = field(default_factory=MCPConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     weather: WeatherToolConfig = field(default_factory=WeatherToolConfig)
+    photo: PhotoToolConfig = field(default_factory=PhotoToolConfig)
     enabled: str = ""  # comma-separated default tools
 
 
@@ -2383,6 +2396,11 @@ enabled = true
 # default_location = ""
 # units = "metric"             # metric or imperial
 # lang = "en"                  # OpenWeatherMap language code
+
+# photo_describe keeps photos on this device. Set true only if you accept that
+# photos may be sent to a cloud model or a model on another machine.
+# [tools.photo]
+# allow_remote_processing = false
 
 [server]
 # Loopback is safe for local use and works without API authentication.

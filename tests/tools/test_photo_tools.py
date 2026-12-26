@@ -180,6 +180,141 @@ class TestPhotoDescribe:
         assert "may not support images" in result.content
 
 
+class _CloudEngine(_FakeEngine):
+    is_cloud = True
+
+
+class _HostEngine(_FakeEngine):
+    """Stands in for Ollama / OpenAI-compatible engines, which keep ``_host``."""
+
+    def __init__(self, host, models=(), **kwargs):
+        super().__init__(**kwargs)
+        self._host = host
+        self._models = list(models)
+
+    def list_models(self):
+        return self._models
+
+
+class _Wrapper:
+    """Stands in for telemetry/guardrail wrappers that hold ``_inner``."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.calls = inner.calls
+
+    def generate(self, messages, model=None, **kwargs):
+        return self._inner.generate(messages, model=model, **kwargs)
+
+
+def _multi_engine(local, cloud):
+    pytest.importorskip("httpx")  # openjarvis.engine imports it
+    from openjarvis.engine.multi import MultiEngine
+
+    cloud.list_models = lambda: ["gpt-4o"]
+    return MultiEngine([("ollama", local), ("cloud", cloud)])
+
+
+def _remote_cases():
+    return [
+        pytest.param(_CloudEngine(), "gpt-4o", id="cloud-engine"),
+        pytest.param(
+            _HostEngine("http://gpu-box.example.com:11434"), "gemma3", id="remote-host"
+        ),
+        pytest.param(_HostEngine("http://192.168.1.20:11434"), "gemma3", id="lan-host"),
+        pytest.param(
+            _HostEngine("http://localhost:11434"),
+            "qwen3-vl:235b-cloud",
+            id="ollama-cloud-model",
+        ),
+        pytest.param(_Wrapper(_CloudEngine()), "gpt-4o", id="wrapped-cloud"),
+    ]
+
+
+class TestPhotoStaysOnDevice:
+    """photo_describe must not send a photo off the device without permission."""
+
+    @pytest.mark.parametrize("engine,model", _remote_cases())
+    def test_photo_not_sent_without_permission(self, photo, engine, model, monkeypatch):
+        import openjarvis.tools.photo_tools as mod
+
+        def _must_not_read(path):
+            raise AssertionError("photo was read for sending without permission")
+
+        monkeypatch.setattr(mod, "_image_bytes_for_vision", _must_not_read)
+        tool = PhotoDescribeTool(
+            engine, model=model, allowed_dirs=[], allow_remote=False
+        )
+        result = tool.execute(path=str(photo))
+        assert not result.success
+        assert "Not sent" in result.content
+        calls = engine.calls if hasattr(engine, "calls") else []
+        assert calls == []
+
+    def test_multi_engine_never_sends_to_cloud(self, photo):
+        local = _HostEngine("http://localhost:11434", models=["gemma3"])
+        cloud = _CloudEngine()
+        tool = PhotoDescribeTool(
+            _multi_engine(local, cloud),
+            model="gemma3",
+            allowed_dirs=[],
+            allow_remote=False,
+        )
+        assert not tool.execute(path=str(photo), model="gpt-4o").success
+        assert tool.execute(path=str(photo)).success
+        assert cloud.calls == []
+        assert len(local.calls) == 1
+
+    def test_default_config_keeps_photo_local(self, photo, monkeypatch):
+        from openjarvis.core import config as config_mod
+
+        monkeypatch.setattr(
+            config_mod, "load_config", lambda *a, **k: config_mod.JarvisConfig()
+        )
+        engine = _CloudEngine()
+        tool = PhotoDescribeTool(engine, model="gpt-4o", allowed_dirs=[])
+        assert not tool.execute(path=str(photo)).success
+        assert engine.calls == []
+        assert tool.is_local
+
+    @pytest.mark.parametrize(
+        "host",
+        ["http://localhost:11434", "http://127.0.0.1:8000", "http://[::1]:11434"],
+    )
+    def test_loopback_engine_is_used(self, photo, host):
+        engine = _HostEngine(host)
+        tool = PhotoDescribeTool(
+            engine, model="gemma3", allowed_dirs=[], allow_remote=False
+        )
+        result = tool.execute(path=str(photo))
+        assert result.success, result.content
+        assert result.metadata["on_device"] is True
+        assert len(engine.calls) == 1
+
+    def test_explicit_permission_allows_remote(self, photo):
+        engine = _CloudEngine()
+        tool = PhotoDescribeTool(
+            engine, model="gpt-4o", allowed_dirs=[], allow_remote=True
+        )
+        result = tool.execute(path=str(photo))
+        assert result.success, result.content
+        assert result.metadata["on_device"] is False
+        assert len(engine.calls) == 1
+        # With remote processing allowed, the executor treats it as external.
+        assert tool.is_local is False
+
+    def test_permission_from_config(self, photo, monkeypatch):
+        from openjarvis.core import config as config_mod
+
+        cfg = config_mod.JarvisConfig()
+        cfg.tools.photo.allow_remote_processing = True
+        monkeypatch.setattr(config_mod, "load_config", lambda *a, **k: cfg)
+        engine = _CloudEngine()
+        tool = PhotoDescribeTool(engine, model="gpt-4o", allowed_dirs=[])
+        assert tool.execute(path=str(photo)).success
+        assert len(engine.calls) == 1
+
+
 def test_photo_engineer_template():
     import importlib
 

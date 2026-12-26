@@ -7,7 +7,9 @@
                        overwritten.
 * ``photo_describe`` — send the image to a vision-capable model (for example
                        ``gemma3`` or ``qwen2.5vl`` on Ollama) and return its
-                       answer.
+                       answer. The photo only goes to a model on this device
+                       unless ``[tools.photo] allow_remote_processing`` is
+                       set; when it is, the tool is treated as external.
 
 All three honour ``[security] allowed_dirs`` and the sensitive-file policy,
 the same way ``file_read`` and ``file_write`` do. Pillow is an optional
@@ -485,6 +487,69 @@ def _image_bytes_for_vision(path: Path) -> bytes:
         return raw
 
 
+def _backend_for(engine: Any, model: str) -> Any:
+    """Follow wrapper engines down to the backend that will serve *model*.
+
+    Handles ``MultiEngine`` (routes by model name) and wrappers that hold the
+    real engine as ``_inner`` (telemetry) or ``_engine`` (guardrails). Returns
+    ``None`` when the route cannot be worked out.
+    """
+    seen = set()
+    current = engine
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "is_cloud", False):
+            return current
+        engine_for = getattr(current, "_engine_for", None)
+        if callable(engine_for):
+            try:
+                current = engine_for(model)
+            except Exception:
+                return None
+            continue
+        inner = getattr(current, "_inner", None) or getattr(current, "_engine", None)
+        if inner is not None and callable(getattr(inner, "generate", None)):
+            current = inner
+            continue
+        return current
+    return None
+
+
+def _is_ollama_cloud_model(model: str) -> bool:
+    # Ollama serves "<name>:<size>-cloud" models from ollama.com, not locally.
+    tag = (model or "").strip().lower()
+    return tag.endswith("-cloud") or tag.endswith(":cloud")
+
+
+def photo_stays_on_device(engine: Any, model: str) -> bool:
+    """Whether sending an image to *engine* for *model* keeps it on this device.
+
+    Cloud engines, engines whose host is not loopback (a LAN server counts as
+    another device), Ollama cloud models and routes that cannot be resolved
+    are all treated as remote. In-process engines with no host stay local.
+    """
+    if engine is None or _is_ollama_cloud_model(model):
+        return False
+    backend = _backend_for(engine, model)
+    if backend is None or getattr(backend, "is_cloud", False):
+        return False
+    host = getattr(backend, "_host", None)
+    if host:
+        from openjarvis.core._network import endpoint_is_loopback
+
+        return endpoint_is_loopback(host)
+    return True
+
+
+def _remote_processing_allowed() -> bool:
+    try:
+        from openjarvis.core.config import load_config
+
+        return bool(load_config().tools.photo.allow_remote_processing)
+    except Exception:
+        return False
+
+
 _DEFAULT_QUESTION = (
     "Describe this photo in detail: subject, composition, lighting, colours, "
     "mood, and any technical problems (blur, noise, exposure, tilt)."
@@ -504,10 +569,30 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
         *,
         model: str = "",
         allowed_dirs: Optional[List[str]] = None,
+        allow_remote: Optional[bool] = None,
     ) -> None:
         self._engine = engine
         self._model = model
+        # None: read [tools.photo] allow_remote_processing when it matters.
+        self._allow_remote = allow_remote
         self._init_paths(allowed_dirs)
+
+    def _remote_allowed(self) -> bool:
+        if self._allow_remote is None:
+            self._allow_remote = _remote_processing_allowed()
+        return self._allow_remote
+
+    @property
+    def is_local(self) -> bool:  # type: ignore[override]
+        """Local unless the user has allowed remote processing.
+
+        Without that permission ``execute`` refuses any model that is not on
+        this device, so nothing leaves it. With the permission, a call may
+        reach a remote model (the ``model`` argument can change per call), so
+        the executor applies the same outbound and injection checks as for
+        other external tools.
+        """
+        return not self._remote_allowed()
 
     @property
     def spec(self) -> ToolSpec:
@@ -516,7 +601,9 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
             description=(
                 "Look at a photo with a vision model and answer a question "
                 "about it (default: a full description plus technical issues). "
-                "Needs a vision-capable model such as gemma3 or qwen2.5vl."
+                "Needs a vision-capable model such as gemma3 or qwen2.5vl. "
+                "Photos are only sent to a model running on this device unless "
+                "the user has allowed remote processing."
             ),
             parameters={
                 "type": "object",
@@ -571,6 +658,16 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
                 "No vision model configured. Pass model, or set "
                 "[intelligence] default_model to a vision model such as gemma3."
             )
+        # Decide before the file is read, so a refused photo never leaves disk.
+        on_device = photo_stays_on_device(engine, model)
+        if not on_device and not self._remote_allowed():
+            return self._fail(
+                f"Not sent: model '{model}' does not run on this device, and "
+                "photos stay on this device unless remote processing is "
+                "allowed. Use a local vision model (for example gemma3 on a "
+                "local Ollama), or set [tools.photo] allow_remote_processing "
+                "= true in config.toml to permit it."
+            )
         try:
             encoded = base64.b64encode(_image_bytes_for_vision(path)).decode("ascii")
         except OSError as exc:
@@ -593,8 +690,18 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
             content=content,
             success=True,
             usage=(result or {}).get("usage", {}),
-            metadata={"path": str(path.resolve()), "model": model},
+            metadata={
+                "path": str(path.resolve()),
+                "model": model,
+                "on_device": on_device,
+            },
         )
 
 
-__all__ = ["PhotoDescribeTool", "PhotoEditTool", "PhotoInfoTool", "PHOTO_EXTENSIONS"]
+__all__ = [
+    "PhotoDescribeTool",
+    "PhotoEditTool",
+    "PhotoInfoTool",
+    "PHOTO_EXTENSIONS",
+    "photo_stays_on_device",
+]
